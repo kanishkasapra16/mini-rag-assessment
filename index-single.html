@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mini RAG — Retrieval-Augmented Q&amp;A</title>
+<style>*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;line-height:1.55}
+header{max-width:860px;margin:0 auto;padding:40px 20px 8px}
+h1{margin:0;font-size:2.4rem;background:linear-gradient(90deg,#38bdf8,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent}
+.tagline{color:#cbd5e1}.byline{color:#94a3b8;font-size:.92rem}
+a{color:#38bdf8}
+main{max-width:860px;margin:0 auto;padding:16px 20px 32px;display:grid;gap:16px}
+.card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px}
+label{font-weight:600;display:block;margin-bottom:10px}
+.row{display:flex;gap:10px}
+input{flex:1;padding:12px 14px;border-radius:10px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:1rem}
+button{padding:12px 20px;border:0;border-radius:10px;background:#0284c7;color:#fff;font-weight:600;cursor:pointer}
+button:hover{background:#0369a1}
+.samples{margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;color:#94a3b8;font-size:.9rem}
+.sample{background:#334155;padding:7px 12px;font-weight:500;font-size:.88rem}
+.sample:hover{background:#475569}
+.status{color:#94a3b8;font-size:.9rem;margin:12px 0 0}
+#answer{font-size:1.05rem}
+#sources li{margin-bottom:14px}
+.src-title{font-weight:700}
+.src-meta{color:#94a3b8;font-size:.85rem}
+.src-text{color:#cbd5e1;margin:4px 0 0}
+.note{color:#94a3b8;font-size:.88rem;border-top:1px solid #334155;padding-top:12px}
+#docs{margin:0;padding-left:18px;color:#cbd5e1}
+footer{max-width:860px;margin:0 auto;padding:0 20px 36px;color:#64748b;font-size:.88rem}
+@media(max-width:560px){.row{flex-direction:column}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Mini RAG</h1>
+  <p class="tagline">Retrieval-Augmented Q&amp;A with chunking, TF-IDF embeddings, reranking &amp; inline citations — runs fully in your browser, no API key needed.</p>
+  <p class="byline">Built by <a href="https://kanishkasapra16.github.io/">Kanishka Sapra</a> · Predusk AI Intern assessment</p>
+</header>
+<main>
+  <section class="card">
+    <label for="question">Ask a question about the knowledge base</label>
+    <div class="row">
+      <input id="question" type="text" placeholder="e.g. Why does RAG reduce hallucinations?" autocomplete="off">
+      <button id="ask">Ask</button>
+    </div>
+    <div class="samples">
+      <span>Try:</span>
+      <button class="sample">Why does RAG reduce hallucinations?</button>
+      <button class="sample">How does reranking improve answers?</button>
+      <button class="sample">What chunk size and overlap should I use?</button>
+      <button class="sample">How do I evaluate a RAG system?</button>
+      <button class="sample">How should AI agents be made reliable?</button>
+    </div>
+    <p id="status" class="status">Loading knowledge base…</p>
+  </section>
+  <section class="card" id="answerCard" hidden>
+    <h2>Answer</h2>
+    <p id="answer"></p>
+    <h3>Retrieved &amp; reranked sources</h3>
+    <ol id="sources"></ol>
+    <p class="note">Pipeline: chunk (500 chars, 80 overlap) → TF-IDF embedding → cosine retrieval (top 8) → rerank (BM25 + phrase + title boost) → extractive grounded answer with citations. No external LLM key is used; see README for the production swap-in points (dense embeddings, pgvector/Pinecone, LLM generation).</p>
+  </section>
+  <section class="card">
+    <h2>Knowledge base</h2>
+    <ul id="docs"></ul>
+  </section>
+</main>
+<footer>Mini RAG Assessment · Kanishka Sapra · <a href="https://github.com/kanishkasapra16/mini-rag-assessment">GitHub repository</a></footer>
+<script>"use strict";
+/* Mini RAG — in-browser retrieval-augmented QA.
+   Pipeline: chunk -> TF-IDF embedding (sparse vector) -> cosine retrieval
+   -> rerank (BM25 + phrase boost + title boost) -> extractive answer
+   with inline citations. No external API key required. */
+
+const CHUNK_SIZE = 500;
+const CHUNK_OVERLAP = 80;
+const RETRIEVE_K = 8;
+const FINAL_K = 3;
+
+const STOPWORDS = new Set(("a an the and or of to in is are was were be been being " +
+  "what why how when where which who whom this that these those it its as at by for " +
+  "with on from into about over under between should would could can do does did " +
+  "i you he she we they me my your our their").split(" "));
+
+function stem(t) {
+  if (t.endsWith("ation")) t = t.slice(0, -5) + "at";
+  else if (t.endsWith("e") && t.length > 5) t = t.slice(0, -1);
+  for (const suf of ["ing", "edly", "ed", "es", "s"]) {
+    if (t.length > suf.length + 3 && t.endsWith(suf)) return t.slice(0, -suf.length);
+  }
+  return t;
+}
+
+function tokenize(text) {
+  return (text.toLowerCase().match(/[a-z0-9]+/g) || [])
+    .filter(t => t.length > 1 && !STOPWORDS.has(t))
+    .map(stem);
+}
+
+function chunkDocument(doc) {
+  const chunks = [];
+  const text = doc.text.trim();
+  let start = 0, index = 0;
+  while (start < text.length) {
+    let end = Math.min(start + CHUNK_SIZE, text.length);
+    if (end < text.length) {
+      const boundary = text.lastIndexOf(". ", end);
+      if (boundary > start + CHUNK_SIZE * 0.5) end = boundary + 1;
+    }
+    chunks.push({
+      id: doc.id + "#" + index,
+      docId: doc.id,
+      title: doc.title,
+      source: doc.source,
+      text: text.slice(start, end).trim()
+    });
+    if (end >= text.length) break;
+    start = Math.max(end - CHUNK_OVERLAP, start + 1);
+    index++;
+  }
+  return chunks;
+}
+
+class VectorStore {
+  constructor(chunks) {
+    this.chunks = chunks;
+    this.docFreq = new Map();
+    this.termFreqs = chunks.map(c => {
+      const tf = new Map();
+      for (const t of tokenize(c.title + " " + c.text)) tf.set(t, (tf.get(t) || 0) + 1);
+      for (const t of tf.keys()) this.docFreq.set(t, (this.docFreq.get(t) || 0) + 1);
+      return tf;
+    });
+    this.avgLen = this.termFreqs.reduce((s, tf) =>
+      s + [...tf.values()].reduce((a, b) => a + b, 0), 0) / Math.max(chunks.length, 1);
+    this.vectors = this.termFreqs.map(tf => this.embed(tf));
+  }
+  idf(term) {
+    const df = this.docFreq.get(term) || 0;
+    return Math.log(1 + (this.chunks.length - df + 0.5) / (df + 0.5)) + 1;
+  }
+  embed(tf) {
+    const vec = new Map();
+    let norm = 0;
+    for (const [term, count] of tf) {
+      const w = (1 + Math.log(count)) * this.idf(term);
+      vec.set(term, w);
+      norm += w * w;
+    }
+    norm = Math.sqrt(norm) || 1;
+    for (const [term, w] of vec) vec.set(term, w / norm);
+    return vec;
+  }
+  queryVector(question) {
+    const tf = new Map();
+    for (const t of tokenize(question)) tf.set(t, (tf.get(t) || 0) + 1);
+    return this.embed(tf);
+  }
+  retrieve(question, k) {
+    const qv = this.queryVector(question);
+    return this.chunks
+      .map((chunk, i) => {
+        let score = 0;
+        for (const [term, w] of qv) score += w * (this.vectors[i].get(term) || 0);
+        return { chunk, index: i, cosine: score };
+      })
+      .filter(r => r.cosine > 0)
+      .sort((a, b) => b.cosine - a.cosine)
+      .slice(0, k);
+  }
+  bm25(question, i) {
+    const tf = this.termFreqs[i];
+    const len = [...tf.values()].reduce((a, b) => a + b, 0);
+    const k1 = 1.5, b = 0.75;
+    let score = 0;
+    for (const term of new Set(tokenize(question))) {
+      const f = tf.get(term) || 0;
+      if (!f) continue;
+      score += this.idf(term) * (f * (k1 + 1)) / (f + k1 * (1 - b + b * len / this.avgLen));
+    }
+    return score;
+  }
+  rerank(question, candidates) {
+    const q = question.toLowerCase();
+    const qTerms = new Set(tokenize(question));
+    return candidates
+      .map(r => {
+        const text = r.chunk.text.toLowerCase();
+        const titleTerms = new Set(tokenize(r.chunk.title));
+        let phraseBoost = 0;
+        const words = q.replace(/[^a-z0-9 ]/g, "").split(/\s+/).filter(Boolean);
+        for (let i = 0; i + 1 < words.length; i++) {
+          if (text.includes(words[i] + " " + words[i + 1])) phraseBoost += 0.6;
+        }
+        let titleBoost = 0;
+        for (const t of qTerms) if (titleTerms.has(t)) titleBoost += 0.8;
+        const bm25 = this.bm25(question, r.index);
+        const final = r.cosine * 4 + bm25 * 0.35 + phraseBoost + titleBoost;
+        return { ...r, bm25, phraseBoost, titleBoost, final };
+      })
+      .sort((a, b) => b.final - a.final);
+  }
+}
+
+function splitSentences(text) {
+  return (text.match(/[^.!?]+[.!?]+/g) || [text]).map(s => s.trim()).filter(Boolean);
+}
+
+function answerQuestion(store, question) {
+  const candidates = store.retrieve(question, RETRIEVE_K);
+  if (!candidates.length) {
+    return { answer: "I could not find anything in the knowledge base that answers this question. Try asking about RAG, chunking, embeddings, reranking, agents, APIs, deployment, analytics, or evaluation.", sources: [] };
+  }
+  const ranked = store.rerank(question, candidates).slice(0, FINAL_K);
+  const qTerms = new Set(tokenize(question));
+  const parts = [];
+  ranked.forEach((r, i) => {
+    const sentences = splitSentences(r.chunk.text)
+      .map(s => ({ s, hits: tokenize(s).filter(t => qTerms.has(t)).length }))
+      .sort((a, b) => b.hits - a.hits);
+    let best = sentences.slice(0, i === 0 ? 2 : 1).filter(x => x.hits > 0);
+    if (i === 0 && !best.length && sentences.length) best = sentences.slice(0, 1);
+    for (const { s } of best) parts.push(s + " [" + (i + 1) + "]");
+  });
+  const answer = parts.length
+    ? parts.join(" ")
+    : ranked[0].chunk.text + " [1]";
+  return { answer, sources: ranked };
+}
+
+/* ---- UI ---- */
+let store = null;
+
+async function init() {
+  const status = document.getElementById("status");
+  try {
+    const docsData = [{"id":"rag-basics","source":"Knowledge Base / AI Concepts","text":"Retrieval-Augmented Generation, or RAG, combines a retriever with a generator. The retriever searches a knowledge base for passages relevant to a user question. The generator then writes an answer grounded in those passages instead of relying only on what the language model memorised during training. RAG reduces hallucinations because answers can cite retrieved sources. It also lets a system use fresh or private documents without retraining the model. A typical RAG pipeline has four stages: document ingestion, chunking and embedding, retrieval and reranking, and answer generation with citations.","title":"Retrieval-Augmented Generation Basics"},{"id":"chunking","source":"Knowledge Base / Ingestion","text":"Chunking splits long documents into smaller passages before embedding. A common strategy is fixed-size chunking with overlap, for example 500 characters per chunk with 80 characters of overlap, so that ideas crossing a boundary are not lost. Semantic chunking instead breaks text at headings, paragraphs, or topic changes. Chunks that are too large dilute the embedding with unrelated ideas and hurt retrieval precision. Chunks that are too small lose context and produce answers that feel incomplete. Good chunking preserves metadata such as document title, section, and source so every retrieved passage can be cited.","title":"Document Chunking Strategies"},{"id":"embeddings","source":"Knowledge Base / Retrieval","text":"An embedding is a numeric vector that represents the meaning of a piece of text. Texts with similar meaning have vectors that point in similar directions, which is measured with cosine similarity. During ingestion, every chunk is embedded once and stored in a vector database such as pgvector, Pinecone, Qdrant, or FAISS. At query time the question is embedded with the same model and the nearest chunk vectors are returned. Dense embeddings capture synonyms and paraphrases, while sparse TF-IDF or BM25 vectors match exact keywords. Hybrid search combines both signals for stronger recall.","title":"Embeddings and Vector Search"},{"id":"reranking","source":"Knowledge Base / Retrieval","text":"First-stage retrieval is optimised for recall: it quickly returns a candidate set, often the top 20 passages, using vector similarity or BM25. A reranker then scores each candidate more carefully against the exact question, using signals such as phrase overlap, title match, and cross-encoder relevance. Only the top few reranked passages are passed to the generator, which keeps the prompt focused and reduces noise. Reranking usually improves answer quality more than increasing the number of retrieved chunks. Evaluation should measure both retrieval quality, for example recall at k, and final answer faithfulness to the cited passages.","title":"Retrieval and Reranking"},{"id":"citations","source":"Knowledge Base / Generation","text":"A grounded answer uses only facts present in the retrieved passages and marks each claim with an inline citation such as [1] or [2]. Citations let a reader verify every statement against its source chunk. If the retrieved passages do not contain the answer, the system should say so instead of inventing facts. Extractive answering copies or lightly joins sentences from the sources, which is highly faithful. Abstractive answering rewrites in new words with a language model, which reads better but needs citation checking to avoid unsupported claims.","title":"Grounded Answers and Citations"},{"id":"agents","source":"Knowledge Base / Agents","text":"An AI agent is a system that plans steps, calls tools, observes results, and iterates toward a goal. Tools can include search, databases, calculators, code execution, and business APIs. Frameworks such as LangChain and LangGraph help structure agent state, routing, and retries. Reliable agents need guardrails: limited tool permissions, input validation, timeouts, and human approval for irreversible actions. Logging every tool call makes agent behaviour debuggable and auditable.","title":"AI Agents and Tool Use"},{"id":"apis","source":"Knowledge Base / Engineering","text":"AI products usually expose REST or GraphQL APIs from a backend service. A typical endpoint accepts a question, runs retrieval, calls a model, and returns the answer with citations and latency metadata. Streaming responses improve perceived speed for long generations. Production APIs need authentication, rate limiting, request validation, structured logging, and error handling for model timeouts. Caching frequent questions and their retrieved passages can cut both cost and latency.","title":"Backend APIs for AI Products"},{"id":"deployment","source":"Knowledge Base / Engineering","text":"Docker packages an application with its dependencies so it runs the same way on a laptop and in the cloud. CI CD pipelines automatically test and deploy every merged change. Free hosting options for demos include GitHub Pages for static frontends, Hugging Face Spaces for Python apps, and Render or Railway free tiers for small backends. Environment variables and secrets must never be committed to a public repository. Health checks, logs, and a simple rollback plan make a demo deployment production-ready.","title":"Deploying AI Applications"},{"id":"data-analytics","source":"Knowledge Base / Data","text":"A data analytics workflow starts with a business question, then collects and cleans data, explores patterns, builds dashboards or models, and communicates recommendations. SQL is used to query and join tables, Python with Pandas for cleaning and analysis, and Power BI or Tableau for interactive dashboards. Good analysis validates data quality first: missing values, duplicates, and outliers can silently distort every chart. The final deliverable should state the insight, the evidence, and the recommended action in plain language.","title":"Data Analytics Workflow"},{"id":"evaluation","source":"Knowledge Base / Evaluation","text":"RAG evaluation uses a fixed set of question and expected-answer pairs. Retrieval metrics include recall at k and mean reciprocal rank, which check whether the right chunk was found. Generation metrics include faithfulness, whether every claim is supported by citations, and answer relevance. A small hand-written eval set of five to twenty questions catches most regressions when chunking or prompts change. Every eval run should record the question, expected answer, actual answer, and cited sources so failures are easy to inspect.","title":"Evaluating RAG Systems"}]; const res = {ok:true, json: async()=>docsData};
+    const docs = await res.json();
+    const chunks = docs.flatMap(chunkDocument);
+    store = new VectorStore(chunks);
+    document.getElementById("docs").innerHTML =
+      docs.map(d => "<li><strong>" + d.title + "</strong> — " + d.source + "</li>").join("");
+    status.textContent = "Knowledge base ready: " + docs.length + " documents, " +
+      chunks.length + " chunks indexed (TF-IDF vectors, in-browser).";
+  } catch (e) {
+    status.textContent = "Could not load the knowledge base. Serve this folder over HTTP (e.g. GitHub Pages) instead of opening the file directly.";
+  }
+}
+
+function ask() {
+  const input = document.getElementById("question");
+  const question = input.value.trim();
+  if (!question || !store) return;
+  const { answer, sources } = answerQuestion(store, question);
+  document.getElementById("answerCard").hidden = false;
+  document.getElementById("answer").textContent = answer;
+  document.getElementById("sources").innerHTML = sources.map(r =>
+    "<li><span class='src-title'>" + r.chunk.title + "</span> " +
+    "<span class='src-meta'>(" + r.chunk.source + " · chunk " + r.chunk.id +
+    " · cosine " + r.cosine.toFixed(3) + " · rerank " + r.final.toFixed(2) + ")</span>" +
+    "<p class='src-text'>" + r.chunk.text + "</p></li>").join("");
+}
+
+document.getElementById("ask").addEventListener("click", ask);
+document.getElementById("question").addEventListener("keydown", e => {
+  if (e.key === "Enter") ask();
+});
+document.querySelectorAll(".sample").forEach(btn =>
+  btn.addEventListener("click", () => {
+    document.getElementById("question").value = btn.textContent;
+    ask();
+  }));
+
+init();
+
+/* Exported for the Node test harness. */
+if (typeof module !== "undefined") {
+  module.exports = { tokenize, chunkDocument, VectorStore, answerQuestion };
+}
+</script>
+</body>
+</html>
